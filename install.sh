@@ -42,6 +42,11 @@ FORCE=0
 HOOKRUNNER_REPOSITORY="${HOOKRUNNER_REPOSITORY:-Clockwork-Pilot/code-plugin}"
 HOOKRUNNER_BASE_URL="${HOOKRUNNER_RELEASE_BASE_URL:-https://github.com/${HOOKRUNNER_REPOSITORY}/releases}"
 COMPONENT=""
+# The GUI is published in the same release repo as the cwpilot CLI (override with GUI_REPOSITORY). Unlike the other two it is optional: a bare
+# install asks first (see ask_gui), and GUI_CHOICE records an explicit flag: yes|no|"".
+GUI_REPOSITORY="${GUI_REPOSITORY:-${REPOSITORY}}"
+GUI_BASE_URL="${GUI_RELEASE_BASE_URL:-${BASE_URL}}"
+GUI_CHOICE=""
 
 # The RSA public key releases are signed with, as PEM (SubjectPublicKeyInfo). Embedded
 # literally -- not read from a sibling file -- because this script must work piped
@@ -66,10 +71,13 @@ vOipVXWeyt0DjfsGpSmBi/MCAwEAAQ==
 
 usage() {
     cat <<EOF
-Usage: install.sh [cwpilot|hookrunner] [VERSION] [--prefix DIRECTORY] [--force]
+Usage: install.sh [cwpilot|hookrunner|gui] [VERSION] [--prefix DIRECTORY] [--force] [--gui|--no-gui]
 
-With no component named, installs the whole cwpilot world: cwpilot and hookrunner.
-Name "cwpilot" or "hookrunner" to install only that one. ("--hookrunner VERSION" is
+With no component named, installs the whole cwpilot world: cwpilot and hookrunner, then
+asks whether to install the GUI as well (default yes). The question is read from the
+terminal, so it works when piped from curl; with no terminal (CI, an agent) nothing can
+answer it, so the GUI is skipped -- pass --gui or --no-gui to decide without a prompt.
+Name "cwpilot", "hookrunner" or "gui" to install only that one. ("--hookrunner VERSION" is
 kept as an alias for "hookrunner VERSION".)
 
 cwpilot comes from the Clockwork-Pilot release assets. hookrunner comes from the
@@ -99,13 +107,15 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "error: --prefix needs a value" >&2; exit 2; }
             PREFIX="$2"; shift 2 ;;
         --force) FORCE=1; shift ;;
+        --gui) GUI_CHOICE=yes; shift ;;
+        --no-gui) GUI_CHOICE=no; shift ;;
         --hookrunner)
             # Kept for the plugin: same as `hookrunner VERSION`.
             [ "$#" -ge 2 ] || { echo "error: --hookrunner needs a version" >&2; exit 2; }
             COMPONENT=hookrunner; VERSION="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
-        cwpilot|hookrunner) COMPONENT="$1"; shift ;;
+        cwpilot|hookrunner|gui) COMPONENT="$1"; shift ;;
         *) VERSION="$1"; shift ;;
     esac
 done
@@ -221,11 +231,12 @@ verify_signature() {
 # versions directory.
 resolve_hookrunner_tag() {
     spec="$1"
+    repo="${2:-$HOOKRUNNER_REPOSITORY}"
     case "$spec" in
         ""|latest)
             ensure_tmpdir
             fetch "latest hookrunner release metadata" \
-                "https://api.github.com/repos/${HOOKRUNNER_REPOSITORY}/releases/latest" \
+                "https://api.github.com/repos/${repo}/releases/latest" \
                 "${tmpdir}/hr-latest.json" -H "Accept: application/vnd.github+json"
             spec="$(awk '/"tag_name":/ { l = $0; sub(/^[^"]*"tag_name": *"/, "", l); sub(/".*$/, "", l); print l; exit }' \
                 "${tmpdir}/hr-latest.json")"
@@ -238,10 +249,10 @@ resolve_hookrunner_tag() {
                 *.*)
                     ensure_tmpdir
                     fetch "hookrunner release list" \
-                        "https://api.github.com/repos/${HOOKRUNNER_REPOSITORY}/releases" \
+                        "https://api.github.com/repos/${repo}/releases" \
                         "${tmpdir}/hr-list.json" -H "Accept: application/vnd.github+json"
                     spec="$(newest_patch_in_family "${tmpdir}/hr-list.json" "$bare")"
-                    [ -n "$spec" ] || { echo "error: no release found for ${bare}.x in ${HOOKRUNNER_REPOSITORY}" >&2; exit 1; }
+                    [ -n "$spec" ] || { echo "error: no release found for ${bare}.x in ${repo}" >&2; exit 1; }
                     ;;
             esac
             ;;
@@ -542,13 +553,78 @@ install_cwpilot() {
 }
 
 
+# Point <prefix>/cwpilot-gui at the stored GUI binary, replaced in one rename like the
+# cwpilot link. The target is absolute since VERSIONS_DIR need not share a parent with PREFIX.
+link_gui() {
+    mkdir -p "$PREFIX"
+    gui_link="${PREFIX}/cwpilot-gui"
+    gui_link_tmp="${gui_link}.link.$$"
+    ln -s "$1" "$gui_link_tmp"
+    mv -f "$gui_link_tmp" "$gui_link"
+    echo "linked ${gui_link} -> $1"
+}
+
+# ── gui: optional, from its own repo ─────────────────────────────────────────────
+# Same shape as hookrunner (resolve the tag, download, verify the embedded signature,
+# then store as <versions dir>/gui-v<VERSION>/gui). Asset name is gui-<platform>.
+install_gui() {
+    command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
+    gui_version="$(resolve_hookrunner_tag "$VERSION" "$GUI_REPOSITORY")"
+    gui_asset="gui-${PLATFORM}"
+    gui_dir="${VERSIONS_DIR}/gui-${gui_version}"
+    if [ "$FORCE" -ne 1 ] && [ -f "${gui_dir}/gui" ] && signature_ok "${gui_dir}/gui"; then
+        echo "gui ${gui_version} (${PLATFORM}) already installed at ${gui_dir}/gui"
+        link_gui "${gui_dir}/gui"
+        return 0
+    fi
+    ensure_tmpdir
+    fetch "gui binary" "${GUI_BASE_URL}/download/${gui_version}/${gui_asset}" "${tmpdir}/${gui_asset}"
+    verify_signature "${tmpdir}/${gui_asset}"
+
+    mkdir -p "$gui_dir"
+    cache_tmp="${gui_dir}/gui.tmp.$$"
+    cp "${tmpdir}/${gui_asset}" "$cache_tmp"
+    chmod 0755 "$cache_tmp"
+    mv -f "$cache_tmp" "${gui_dir}/gui"
+    echo "installed gui ${gui_version} (${PLATFORM}) to ${gui_dir}/gui"
+    link_gui "${gui_dir}/gui"
+
+    ls -1dt "${VERSIONS_DIR}"/gui-v* 2>/dev/null | tail -n +3 |
+        while IFS= read -r stale; do
+            [ -d "$stale" ] && rm -rf "$stale"
+        done
+    return 0
+}
+
+# Whether a bare install should also fetch the GUI. An explicit --gui/--no-gui wins.
+# Otherwise ask on /dev/tty -- stdin may be the script itself (`curl | sh`) -- and treat
+# an empty answer as yes. No terminal means nobody can answer (an agent, CI): skip, and
+# say how to opt in, rather than block on a read that would never return.
+ask_gui() {
+    case "$GUI_CHOICE" in
+        yes) return 0 ;;
+        no) return 1 ;;
+    esac
+    if ! ( : </dev/tty ) 2>/dev/null; then
+        echo "skipped gui: no terminal to ask on; re-run with --gui to install it"
+        return 1
+    fi
+    printf 'Install the GUI as well? [Y/n] ' >/dev/tty
+    answer=""
+    read -r answer </dev/tty || answer=n
+    case "$answer" in
+        ""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Warn (never fail) when the install prefix isn't on $PATH, so the user knows why a
-# freshly installed cwpilot/hookrunner "isn't found".
+# freshly installed cwpilot/hookrunner/cwpilot-gui "isn't found".
 check_path() {
     case ":${PATH:-}:" in
         *":${PREFIX%/}:"* | *":${PREFIX%/}/:"*) return 0 ;;
     esac
-    echo "warning: ${PREFIX} is not in your \$PATH, so cwpilot and hookrunner won't be found by name." >&2
+    echo "warning: ${PREFIX} is not in your \$PATH, so cwpilot, hookrunner and cwpilot-gui won't be found by name." >&2
     echo "         add it for this shell and future ones with:" >&2
     echo "           echo 'export PATH=\"${PREFIX}:\$PATH\"' >> ~/.bashrc && export PATH=\"${PREFIX}:\$PATH\"" >&2
 }
@@ -565,6 +641,15 @@ case "$COMPONENT" in
         fi
         install_cwpilot ;;
     hookrunner) install_hookrunner ;;
+    gui)
+        # Like cwpilot, the GUI tracks a major.minor (minor = API change) and floats to
+        # that family's newest patch, so an exact patch is refused.
+        if printf '%s' "$VERSION" | awk '{ s = $0 } END { exit !(s ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/) }'; then
+            fam="${VERSION#v}"; fam="${fam%.*}"
+            echo "error: invalid version: ${VERSION} -- gui takes major.minor (e.g. ${fam}), not a patch" >&2
+            exit 2
+        fi
+        install_gui ;;
     *)
         # hookrunner is per-patch (it keeps the exact VERSION), while cwpilot only
         # tracks the plugin's major.minor and always takes that family's newest patch.
@@ -572,7 +657,8 @@ case "$COMPONENT" in
             *.*.*) VERSION="${VERSION#v}"; VERSION="${VERSION%.*}" ;;
         esac
         install_cwpilot
-        install_hookrunner ;;
+        install_hookrunner
+        if ask_gui; then install_gui; fi ;;
 esac
 
 check_path

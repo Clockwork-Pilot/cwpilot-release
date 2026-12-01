@@ -668,6 +668,114 @@ class InstallShTestCase(unittest.TestCase):
         names = sorted(p.name for p in self.versions_dir().iterdir())
         self.assertEqual(names, ["hookrunner-v1.1.0", "hookrunner-v1.2.0"])
 
+    # -- gui mode: gui-vX.Y.Z tags in the same repo as the CLI -----------------
+
+    def make_signed_gui(self, tag: str, content: bytes = b"#!/bin/sh\necho gui\n", cache_key: bool = False):
+        asset = f"gui-{PLATFORM}"
+        priv, pub = (self.cache_priv, self.cache_pub) if cache_key else make_keypair(self.work, f"gui-{tag}")
+        binary = self.work / f"gui-{tag}-{asset}"
+        binary.write_bytes(signed_bytes(content, priv, self.work))
+        return {
+            "pub": pub, "binary": binary,
+            "rule": {"match": f"download/{tag}/{asset}", "action": "copy", "src": str(binary)},
+        }
+
+    def gui_dir(self, tag: str) -> Path:
+        return self.versions_dir() / tag
+
+    # CLI releases interleaved with GUI ones; GUI releases are never "latest".
+    MIXED_TAGS = ["v0.3.5", "gui-v0.4.2", "gui-v0.4.1", "v0.3.4", "gui-v0.3.9", "v0.3.3"]
+
+    def test_gui_latest_picks_newest_gui_tag_not_the_cli_latest(self):
+        self.install_fake_curl()
+        gui = self.make_signed_gui("gui-v0.4.2")
+        self.set_rules([
+            {"match": "releases/latest", "action": "fail", "message": "gui must not use /releases/latest"},
+            {"match": "/releases?per_page", "action": "content", "body": release_list_json(self.MIXED_TAGS)},
+            gui["rule"],
+        ])
+
+        result = self.run_install("gui", everything=True, extra_env={"CWPILOT_SIGNING_PUBKEY": str(gui["pub"])})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        d = self.gui_dir("gui-v0.4.2")
+        self.assertEqual((d / "gui").read_bytes(), gui["binary"].read_bytes())
+        self.assertEqual((self.home / ".local" / "bin" / "cwpilot-gui").resolve(), (d / "gui").resolve())
+
+    def test_gui_major_minor_resolves_within_gui_tags_only(self):
+        self.install_fake_curl()
+        gui = self.make_signed_gui("gui-v0.4.2")
+        self.set_rules([
+            {"match": "/releases?per_page", "action": "content", "body": release_list_json(self.MIXED_TAGS)},
+            gui["rule"],
+        ])
+
+        result = self.run_install("gui", "0.4", everything=True, extra_env={"CWPILOT_SIGNING_PUBKEY": str(gui["pub"])})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.gui_dir("gui-v0.4.2") / "gui").exists())
+
+    def test_gui_family_without_a_gui_release_errors_even_if_cli_tag_matches(self):
+        self.install_fake_curl()
+        # v0.3.x exists for the CLI, but the GUI has only gui-v0.3.9 -- ask for 0.5.
+        self.set_rules([{"match": "/releases?per_page", "action": "content", "body": release_list_json(self.MIXED_TAGS)}])
+
+        result = self.run_install("gui", "0.5", everything=True)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no gui release found for 0.5.x", result.stderr)
+
+    def test_gui_rejects_a_patch_version(self):
+        self.install_fake_curl()
+        result = self.run_install("gui", "0.4.1", everything=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gui takes major.minor", result.stderr)
+
+    def test_cli_family_lookup_ignores_gui_tags(self):
+        self.install_fake_curl()
+        release = self.make_signed_release("v0.3.5")
+        self.set_rules([
+            {"match": "/releases", "endswith": "/releases", "action": "content",
+             "body": release_list_json(self.MIXED_TAGS)},
+            release["tags_rule"], release["download_rule"],
+        ])
+
+        result = self.run_install("0.3", extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.version_dirs(), ["v0.3.5"])
+
+    def test_bare_install_gui_version_is_independent_of_the_cli_version(self):
+        self.install_fake_curl()
+        self.seed_cached_version("v0.3.5")
+        self.seed_hookrunner("v0.3.5")
+        gui = self.make_signed_gui("gui-v0.4.2", cache_key=True)
+        self.set_rules([
+            {"match": "/releases", "endswith": "/releases", "action": "content",
+             "body": release_list_json(self.MIXED_TAGS)},
+            {"match": "/releases?per_page", "action": "content", "body": release_list_json(self.MIXED_TAGS)},
+            gui["rule"],
+        ])
+
+        result = self.run_install("0.3.5", "--gui", everything=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # CLI and hookrunner were cached; the GUI got its own newest tag, not v0.3.x.
+        self.assertTrue((self.gui_dir("gui-v0.4.2") / "gui").exists())
+        self.assertFalse(any("gui-v0.3" in c for c in self.curl_calls()))
+
+    def test_gui_version_flag_pins_an_exact_tag_offline(self):
+        self.install_fake_curl()
+        gui = self.make_signed_gui("gui-v0.4.1")
+        self.set_rules([gui["rule"]])
+
+        result = self.run_install("gui", "--gui-version", "gui-v0.4.1", everything=True,
+                                  extra_env={"CWPILOT_SIGNING_PUBKEY": str(gui["pub"])})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("api.github.com" in c for c in self.curl_calls()))
+        self.assertTrue((self.gui_dir("gui-v0.4.1") / "gui").exists())
+
     def test_cached_version_without_an_embedded_signature_is_downloaded_again(self):
         """An install from before signatures were embedded is not blessed: it is replaced
         by a verified download."""

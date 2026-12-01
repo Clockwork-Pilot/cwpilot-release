@@ -47,6 +47,8 @@ COMPONENT=""
 GUI_REPOSITORY="${GUI_REPOSITORY:-${REPOSITORY}}"
 GUI_BASE_URL="${GUI_RELEASE_BASE_URL:-${BASE_URL}}"
 GUI_CHOICE=""
+# The GUI has its own version stream (gui-vX.Y.Z tags); empty means the newest GUI release.
+GUI_VERSION="${CWPILOT_GUI_VERSION:-}"
 
 # The RSA public key releases are signed with, as PEM (SubjectPublicKeyInfo). Embedded
 # literally -- not read from a sibling file -- because this script must work piped
@@ -71,7 +73,7 @@ vOipVXWeyt0DjfsGpSmBi/MCAwEAAQ==
 
 usage() {
     cat <<EOF
-Usage: install.sh [cwpilot|hookrunner|gui] [VERSION] [--prefix DIRECTORY] [--force] [--gui|--no-gui]
+Usage: install.sh [cwpilot|hookrunner|gui] [VERSION] [--prefix DIRECTORY] [--force] [--gui|--no-gui] [--gui-version VERSION]
 
 With no component named, installs the whole cwpilot world: cwpilot and hookrunner, then
 asks whether to install the GUI as well (default yes). The question is read from the
@@ -109,6 +111,9 @@ while [ "$#" -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --gui) GUI_CHOICE=yes; shift ;;
         --no-gui) GUI_CHOICE=no; shift ;;
+        --gui-version)
+            [ "$#" -ge 2 ] || { echo "error: --gui-version needs a value" >&2; exit 2; }
+            GUI_VERSION="$2"; shift 2 ;;
         --hookrunner)
             # Kept for the plugin: same as `hookrunner VERSION`.
             [ "$#" -ge 2 ] || { echo "error: --hookrunner needs a version" >&2; exit 2; }
@@ -318,8 +323,8 @@ install_hookrunner() {
 # nothing if none match. Field-by-field comparison rather than a regex built from
 # `family`, so a literal "." in it is never accidentally treated as "any character".
 newest_patch_in_family() {
-    json_file="$1"; family="$2"
-    awk -v family="$family" '
+    json_file="$1"; family="$2"; tagprefix="${3:-}"
+    awk -v family="$family" -v tagprefix="$tagprefix" '
         BEGIN { split(family, f, "."); fmajor = f[1]; fminor = f[2] }
         /"tag_name":/ {
             line = $0
@@ -327,6 +332,10 @@ newest_patch_in_family() {
             sub(/".*$/, "", line)
             tag = line
             bare = tag
+            if (tagprefix != "") {
+                if (index(bare, tagprefix) != 1) next
+                bare = substr(bare, length(tagprefix) + 1)
+            }
             sub(/^v/, "", bare)
             nf = split(bare, parts, ".")
             if (nf == 3 && parts[1] == fmajor && parts[2] == fminor && parts[3] ~ /^[0-9]+$/) {
@@ -564,21 +573,66 @@ link_gui() {
     echo "linked ${gui_link} -> $1"
 }
 
-# ── gui: optional, from its own repo ─────────────────────────────────────────────
-# Same shape as hookrunner (resolve the tag, download, verify the embedded signature,
-# then store as <versions dir>/gui-v<VERSION>/gui). Asset name is gui-<platform>.
+# ── gui: optional, same repo as the CLI, its own tag stream ─────────────────────
+# GUI releases are tagged gui-vX.Y.Z (the CLI's stay vX.Y.Z) and must be published with
+# `gh release create gui-vX.Y.Z --latest=false`, so /releases/latest keeps meaning "the
+# newest CLI". GUI tags therefore come from the release list, never from /latest.
+# Prints the full tag (e.g. gui-v0.4.1) for an empty/"latest" spec (newest GUI release),
+# a bare major.minor (that family's newest patch), or an exact tag.
+resolve_gui_tag() {
+    spec="$1"
+    bare="${spec#gui-}"; bare="${bare#v}"
+    case "$spec" in
+        ""|latest|*.*)
+            case "$bare" in
+                *.*.*) ;;
+                *)
+                    ensure_tmpdir
+                    fetch "gui release list" \
+                        "https://api.github.com/repos/${GUI_REPOSITORY}/releases?per_page=100" \
+                        "${tmpdir}/gui-list.json" -H "Accept: application/vnd.github+json"
+                    case "$spec" in
+                        ""|latest)
+                            # The list is newest-first: the first gui-v* tag is the newest GUI.
+                            spec="$(awk '/"tag_name":/ { l = $0; sub(/^[^"]*"tag_name": *"/, "", l); sub(/".*$/, "", l); if (index(l, "gui-v") == 1) { print l; exit } }' \
+                                "${tmpdir}/gui-list.json")"
+                            [ -n "$spec" ] || { echo "error: no gui release (gui-v*) found in ${GUI_REPOSITORY}" >&2; exit 1; }
+                            ;;
+                        *)
+                            spec="$(newest_patch_in_family "${tmpdir}/gui-list.json" "$bare" "gui-")"
+                            [ -n "$spec" ] || { echo "error: no gui release found for ${bare}.x in ${GUI_REPOSITORY}" >&2; exit 1; }
+                            ;;
+                    esac
+                    ;;
+            esac
+            ;;
+    esac
+    case "$spec" in
+        gui-v*) ;;
+        gui-*) spec="gui-v${spec#gui-}" ;;
+        v*) spec="gui-${spec}" ;;
+        *) spec="gui-v${spec}" ;;
+    esac
+    case "$spec" in
+        gui-v|*/*|*..*) echo "error: invalid gui version: ${spec}" >&2; exit 2 ;;
+    esac
+    printf '%s\n' "$spec"
+}
+
+# Stored as <versions dir>/gui-v<VERSION>/gui. Asset name is gui-<platform>.
 install_gui() {
     command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
-    gui_version="$(resolve_hookrunner_tag "$VERSION" "$GUI_REPOSITORY")"
+    gui_tag="$(resolve_gui_tag "$GUI_VERSION")"
+    gui_version="${gui_tag#gui-}"
     gui_asset="gui-${PLATFORM}"
-    gui_dir="${VERSIONS_DIR}/gui-${gui_version}"
+    gui_dir="${VERSIONS_DIR}/${gui_tag}"
     if [ "$FORCE" -ne 1 ] && [ -f "${gui_dir}/gui" ] && signature_ok "${gui_dir}/gui"; then
         echo "gui ${gui_version} (${PLATFORM}) already installed at ${gui_dir}/gui"
         link_gui "${gui_dir}/gui"
         return 0
     fi
     ensure_tmpdir
-    fetch "gui binary" "${GUI_BASE_URL}/download/${gui_version}/${gui_asset}" "${tmpdir}/${gui_asset}"
+    fetch "gui binary" "${GUI_BASE_URL}/download/${gui_tag}/${gui_asset}" "${tmpdir}/${gui_asset}"
     verify_signature "${tmpdir}/${gui_asset}"
 
     mkdir -p "$gui_dir"
@@ -642,6 +696,9 @@ case "$COMPONENT" in
         install_cwpilot ;;
     hookrunner) install_hookrunner ;;
     gui)
+        # `install.sh gui [VERSION]`: the positional version is the GUI's own.
+        [ -n "$GUI_VERSION" ] || GUI_VERSION="$VERSION"
+        VERSION="$GUI_VERSION"
         # Like cwpilot, the GUI tracks a major.minor (minor = API change) and floats to
         # that family's newest patch, so an exact patch is refused.
         if printf '%s' "$VERSION" | awk '{ s = $0 } END { exit !(s ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/) }'; then

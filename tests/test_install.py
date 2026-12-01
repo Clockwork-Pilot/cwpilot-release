@@ -124,11 +124,23 @@ def release_json(tag_name: str, asset_name: str, digest_hex: str) -> str:
     )
 
 
+def latest_rules(tag: str, digest: str) -> list:
+    """curl rules for resolving "latest" to cli-<tag> and fetching that tag's metadata,
+    which reports `digest` for the CLI asset."""
+    return [
+        {"match": "/releases?per_page", "action": "content", "body": release_list_json([tag])},
+        {"match": f"releases/tags/cli-{tag}", "action": "content",
+         "body": release_json(f"cli-{tag}", ASSET, digest)},
+    ]
+
+
 def release_list_json(tags: list) -> str:
     """A GET .../releases (list) response body for the given tags, same
-    pretty-printed shape as a single release object."""
+    pretty-printed shape as a single release object. CLI tags are given as vX.Y.Z and
+    published as cli-vX.Y.Z; gui-v* tags are passed through."""
     return json.dumps(
-        [{"tag_name": tag, "assets": [{"name": f"cwpilot-{PLATFORM}", "digest": "sha256:" + "0" * 64}]} for tag in tags],
+        [{"tag_name": tag if tag.startswith("gui-") else f"cli-{tag}",
+          "assets": [{"name": f"cwpilot-{PLATFORM}", "digest": "sha256:" + "0" * 64}]} for tag in tags],
         indent=2,
     )
 
@@ -205,7 +217,7 @@ class InstallShTestCase(unittest.TestCase):
             parts = bare.split(".")
             if len(parts) == 3 and all(p.isdigit() for p in parts):
                 rules = json.loads(self.rules_file.read_text()) if self.rules_file.exists() else []
-                rules.insert(0, {"match": "/releases", "endswith": "/releases", "action": "content",
+                rules.insert(0, {"match": "/releases", "endswith": "per_page=100", "action": "content",
                                  "body": release_list_json([f"v{bare}"])})
                 self.set_rules(rules)
                 arg = ".".join(parts[:2])
@@ -261,17 +273,18 @@ class InstallShTestCase(unittest.TestCase):
             "binary": binary,
             "content": content,
             "digest": digest,
-            "metadata_rule": {
-                "match": "releases/latest",
-                "action": "content",
-                "body": release_json(tag, ASSET, digest),
-            },
+            # "latest" now resolves from the release list (newest cli-v* tag), then the
+            # tag's own metadata is fetched for the digest.
+            "latest_rules": [
+                {"match": "/releases?per_page", "action": "content", "body": release_list_json([tag])},
+                {"match": f"releases/tags/cli-{tag}", "action": "content", "body": release_json(f"cli-{tag}", ASSET, digest)},
+            ],
             "tags_rule": {
-                "match": f"releases/tags/{tag}",
+                "match": f"releases/tags/cli-{tag}",
                 "action": "content",
-                "body": release_json(tag, ASSET, digest),
+                "body": release_json(f"cli-{tag}", ASSET, digest),
             },
-            "download_rule": {"match": f"download/{tag}/{ASSET}", "action": "copy", "src": str(binary)},
+            "download_rule": {"match": f"download/cli-{tag}/{ASSET}", "action": "copy", "src": str(binary)},
         }
 
     # -- tests --------------------------------------------------------------
@@ -285,7 +298,7 @@ class InstallShTestCase(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.curl_calls()), 1, "only the family's release list is fetched; the cached binary is not re-downloaded")
-        self.assertTrue(self.curl_calls()[0].endswith("/releases"))
+        self.assertTrue(self.curl_calls()[0].endswith("/releases?per_page=100"))
         self.assertEqual(os.readlink(self.stable_link()), str(self.versions_dir() / "v1.2.3" / "cwpilot"))
 
     def test_bare_version_normalizes_to_v_prefixed_tag_and_reuses_cache(self):
@@ -313,7 +326,7 @@ class InstallShTestCase(unittest.TestCase):
         # not create a second "latest" copy of the same release.
         self.install_fake_curl()
         self.set_rules([
-            {"match": "releases/latest", "action": "content", "body": release_json("v1.1.1", ASSET, "unused")},
+            {"match": "/releases?per_page", "action": "content", "body": release_list_json(["v1.1.1"])},
         ])
         self.seed_cached_version("v1.1.1", content=b"#!/bin/sh\necho pinned-1.1.1\n")
 
@@ -326,15 +339,15 @@ class InstallShTestCase(unittest.TestCase):
             "resolving latest must not create a separate 'latest' directory",
         )
         self.assertEqual(os.readlink(self.stable_link()), str(self.versions_dir() / "v1.1.1" / "cwpilot"))
-        # Only the metadata lookup should happen -- no binary/signature re-download
+        # Only the release-list lookup should happen -- no binary/signature re-download
         # for a release that's already cached under its resolved tag.
         self.assertEqual(len(self.curl_calls()), 1)
-        self.assertIn("releases/latest", self.curl_calls()[0])
+        self.assertIn("/releases?per_page", self.curl_calls()[0])
 
     def test_latest_cold_download_verifies_and_caches_under_resolved_tag(self):
         self.install_fake_curl()
         release = self.make_signed_release("v2.0.0", content=b"#!/bin/sh\necho fresh-2.0.0\n")
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
 
@@ -349,30 +362,40 @@ class InstallShTestCase(unittest.TestCase):
     def test_second_latest_run_same_tag_reuses_cache_without_redownload(self):
         self.install_fake_curl()
         release = self.make_signed_release("v2.0.0", content=b"#!/bin/sh\necho fresh-2.0.0\n")
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
         first = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
         self.assertEqual(first.returncode, 0, first.stderr)
 
         # Second run: only the metadata lookup is allowed to succeed: prove the
         # binary/signature are not re-fetched once the resolved tag is cached.
         self.set_rules([
-            release["metadata_rule"],
-            {"match": f"download/v2.0.0/{ASSET}", "action": "fail", "message": "must not be called"},
+            *release["latest_rules"],
+            {"match": f"download/cli-v2.0.0/{ASSET}", "action": "fail", "message": "must not be called"},
         ])
         second = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
 
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(self.version_dirs(), ["v2.0.0"])
 
+    def test_cli_tag_is_cli_v_prefixed_never_vcli(self):
+        """Releases are tagged cli-vX.Y.Z; the URL must be .../download/cli-v0.0.1/...,
+        and an explicitly typed cli-v0.0.1 must not become vcli-v0.0.1."""
+        self.install_fake_curl()
+        release = self.make_signed_release("v0.0.1")
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
+
+        for args in ([], ["cli-v0.0.1"]):
+            result = self.run_install(*args, extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"]), "CWPILOT_INSTALL_PREFIX": str(self.home / "b")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.version_dirs(), ["v0.0.1"])
+        self.assertFalse(any("vcli" in c for c in self.curl_calls()), self.curl_calls())
+        self.assertTrue(any("/download/cli-v0.0.1/" in c for c in self.curl_calls()))
+
     def test_checksum_mismatch_is_rejected_and_leaves_no_partial_cache(self):
         self.install_fake_curl()
         release = self.make_signed_release("v3.0.0")
-        bad_metadata = {
-            "match": "releases/latest",
-            "action": "content",
-            "body": release_json("v3.0.0", ASSET, "0" * 64),  # wrong digest
-        }
-        self.set_rules([bad_metadata, release["download_rule"]])
+        bad_metadata = latest_rules("v3.0.0", "0" * 64)  # wrong digest
+        self.set_rules([*bad_metadata, release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
 
@@ -392,7 +415,7 @@ class InstallShTestCase(unittest.TestCase):
         other_priv = self.work / "other-priv.pem"
         subprocess.run(["openssl", "genrsa", "-out", str(other_priv), "2048"], check=True, capture_output=True)
         subprocess.run(["openssl", "rsa", "-in", str(other_priv), "-pubout", "-out", str(other_pub)], check=True, capture_output=True)
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(other_pub)})
 
@@ -735,7 +758,7 @@ class InstallShTestCase(unittest.TestCase):
         self.install_fake_curl()
         release = self.make_signed_release("v0.3.5")
         self.set_rules([
-            {"match": "/releases", "endswith": "/releases", "action": "content",
+            {"match": "/releases", "endswith": "per_page=100", "action": "content",
              "body": release_list_json(self.MIXED_TAGS)},
             release["tags_rule"], release["download_rule"],
         ])
@@ -751,7 +774,7 @@ class InstallShTestCase(unittest.TestCase):
         self.seed_hookrunner("v0.3.5")
         gui = self.make_signed_gui("gui-v0.4.2", cache_key=True)
         self.set_rules([
-            {"match": "/releases", "endswith": "/releases", "action": "content",
+            {"match": "/releases", "endswith": "per_page=100", "action": "content",
              "body": release_list_json(self.MIXED_TAGS)},
             {"match": "/releases?per_page", "action": "content", "body": release_list_json(self.MIXED_TAGS)},
             gui["rule"],
@@ -795,7 +818,7 @@ class InstallShTestCase(unittest.TestCase):
         cached = self.seed_cached_version("v2.0.0", content=b"#!/bin/sh\necho tampered\n")
         # Signed by the cache key, but the install trusts only the release key: the
         # cached file does not verify, so it must be replaced, not linked.
-        self.set_rules([release["tags_rule"], {"match": f"download/v2.0.0/{ASSET}", "action": "fail",
+        self.set_rules([release["tags_rule"], {"match": f"download/cli-v2.0.0/{ASSET}", "action": "fail",
                                                 "message": "404"}])
 
         result = self.run_install("v2.0.0", extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
@@ -810,9 +833,8 @@ class InstallShTestCase(unittest.TestCase):
         unsigned = self.work / "unsigned"
         unsigned.write_bytes(release["content"])
         self.set_rules([
-            {"match": "releases/latest", "action": "content",
-             "body": release_json("v2.0.0", ASSET, hashlib.sha256(release["content"]).hexdigest())},
-            {"match": f"download/v2.0.0/{ASSET}", "action": "copy", "src": str(unsigned)},
+            *latest_rules("v2.0.0", hashlib.sha256(release["content"]).hexdigest()),
+            {"match": f"download/cli-v2.0.0/{ASSET}", "action": "copy", "src": str(unsigned)},
         ])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
@@ -837,9 +859,8 @@ class InstallShTestCase(unittest.TestCase):
                 bad = self.work / "damaged"
                 bad.write_bytes(content)
                 self.set_rules([
-                    {"match": "releases/latest", "action": "content",
-                     "body": release_json("v2.0.0", ASSET, hashlib.sha256(content).hexdigest())},
-                    {"match": f"download/v2.0.0/{ASSET}", "action": "copy", "src": str(bad)},
+                    *latest_rules("v2.0.0", hashlib.sha256(content).hexdigest()),
+                    {"match": f"download/cli-v2.0.0/{ASSET}", "action": "copy", "src": str(bad)},
                 ])
                 result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
                 self.assertNotEqual(result.returncode, 0)
@@ -851,7 +872,7 @@ class InstallShTestCase(unittest.TestCase):
         signed by any other key is refused."""
         self.install_fake_curl()
         release = self.make_signed_release("v2.0.0")
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": ""})
 
@@ -869,7 +890,7 @@ class InstallShTestCase(unittest.TestCase):
         """No signing.pub and no .sig: nothing in the versions dir is a trust input."""
         self.install_fake_curl()
         release = self.make_signed_release("v2.0.0")
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
 
@@ -896,7 +917,7 @@ class InstallShTestCase(unittest.TestCase):
         self.stable_link().parent.mkdir(parents=True)
         os.symlink(self.versions_dir() / "v0.9.0" / "cwpilot", self.stable_link())
         release = self.make_signed_release("v2.0.0")
-        self.set_rules([release["metadata_rule"], release["download_rule"]])
+        self.set_rules([*release["latest_rules"], release["download_rule"]])
 
         result = self.run_install(extra_env={"CWPILOT_SIGNING_PUBKEY": str(release["pub"])})
 

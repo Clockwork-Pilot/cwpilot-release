@@ -359,36 +359,30 @@ install_cwpilot() {
     # versions/1.1.1/). So the alias is always resolved against the API first -- a small
     # JSON request, not the binary -- and everything downstream (cache directory, digest
     # lookup, download URL) uses the resolved tag, exactly like an explicit version.
+    # CLI releases are tagged cli-vX.Y.Z (GUI ones gui-vX.Y.Z) in the same repo, so
+    # /releases/latest can't be trusted to mean "the newest CLI": it is resolved from the
+    # release list instead, filtering on the cli-v prefix. VERSION itself stays the bare
+    # vX.Y.Z -- that is the local directory name the plugin expects; CLI_TAG is the git tag.
     prefetched_metadata=""
+    VERSION="${VERSION#cli-}"
     if [ -z "$VERSION" ] || [ "$VERSION" = latest ]; then
         command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
         ensure_tmpdir
-        prefetched_metadata="${tmpdir}/release.json"
-        fetch "latest release metadata" "https://api.github.com/repos/${REPOSITORY}/releases/latest" \
-            "$prefetched_metadata" -H "Accept: application/vnd.github+json"
-
-        # Same pretty-printed-JSON, no-parser-needed approach as extract_digest below:
-        # "tag_name" appears once, at the top level of the release object.
-        tag="$(awk '
-            /"tag_name":/ {
-                line = $0
-                sub(/^[^"]*"tag_name": *"/, "", line)
-                sub(/".*$/, "", line)
-                print line
-                exit
-            }
-        ' "$prefetched_metadata")"
+        fetch "release list" "https://api.github.com/repos/${REPOSITORY}/releases?per_page=100" \
+            "${tmpdir}/releases.json" -H "Accept: application/vnd.github+json"
+        # The list is newest-first: the first cli-v* tag is the newest CLI release.
+        tag="$(awk '/"tag_name":/ { l = $0; sub(/^[^"]*"tag_name": *"/, "", l); sub(/".*$/, "", l); if (index(l, "cli-v") == 1) { print l; exit } }' \
+            "${tmpdir}/releases.json")"
         [ -n "$tag" ] || {
-            echo "error: no tag_name found in latest release metadata" >&2
+            echo "error: no cli release (cli-v*) found in ${REPOSITORY}" >&2
             exit 1
         }
-        VERSION="$tag"
+        VERSION="${tag#cli-}"
     else
         # A bare major.minor (exactly one dot once any "v" is stripped, e.g. "0.1" or
         # "v0.1") resolves to that family's newest patch via the full release list --
         # "major.minor" can't exist as a literal tag. A full major.minor.patch (two dots)
-        # falls straight through, normalized below exactly as before; this is the only
-        # new shape.
+        # falls straight through, normalized below.
         bare="${VERSION#v}"
         case "$bare" in
             *.*.*) ;;
@@ -396,27 +390,21 @@ install_cwpilot() {
                 command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
                 ensure_tmpdir
                 family_list="${tmpdir}/releases.json"
-                # The default page (30 releases) is assumed to cover this family -- fine
-                # for a project this young; revisit with ?per_page=/pagination once release
-                # history outgrows one page.
-                fetch "release list" "https://api.github.com/repos/${REPOSITORY}/releases" \
+                fetch "release list" "https://api.github.com/repos/${REPOSITORY}/releases?per_page=100" \
                     "$family_list" -H "Accept: application/vnd.github+json"
-                resolved="$(newest_patch_in_family "$family_list" "$bare")"
+                resolved="$(newest_patch_in_family "$family_list" "$bare" "cli-")"
                 [ -n "$resolved" ] || {
                     echo "error: no release found for ${bare}.x in ${REPOSITORY}" >&2
                     exit 1
                 }
-                VERSION="$resolved"
+                VERSION="${resolved#cli-}"
                 ;;
         esac
     fi
 
-    # This repo's tags are v-prefixed (v1.0.0), not bare versions -- and GitHub's tag
-    # and download URLs need the literal tag, so a version typed without the "v" (e.g.
-    # "1.0.0") is normalized to match it. Resolved-from-latest and explicitly-typed
-    # versions both go through this, so "latest" and "v1.0.0"/"1.0.0" converge on the
-    # exact same string and therefore the same cache directory -- no duplicate installs
-    # of the same release under two different-looking names.
+    # A version typed without the "v" (e.g. "1.0.0") is normalized to vX.Y.Z, so "latest",
+    # "cli-v1.0.0", "v1.0.0" and "1.0.0" all converge on the same string and therefore the
+    # same cache directory -- no duplicate installs of one release under different names.
     case "$VERSION" in
         v*) ;;
         *) VERSION="v${VERSION}" ;;
@@ -429,8 +417,9 @@ install_cwpilot() {
         v|*/*) echo "error: invalid version: ${VERSION}" >&2; exit 2 ;;
     esac
 
-    RELEASE_URL="${BASE_URL}/download/${VERSION}"
-    API_URL="https://api.github.com/repos/${REPOSITORY}/releases/tags/${VERSION}"
+    CLI_TAG="cli-${VERSION}"
+    RELEASE_URL="${BASE_URL}/download/${CLI_TAG}"
+    API_URL="https://api.github.com/repos/${REPOSITORY}/releases/tags/${CLI_TAG}"
 
     destination="${PREFIX}/cwpilot"
     cwpilot_version="${VERSIONS_DIR}/${VERSION}"
@@ -574,9 +563,9 @@ link_gui() {
 }
 
 # ── gui: optional, same repo as the CLI, its own tag stream ─────────────────────
-# GUI releases are tagged gui-vX.Y.Z (the CLI's stay vX.Y.Z) and must be published with
-# `gh release create gui-vX.Y.Z --latest=false`, so /releases/latest keeps meaning "the
-# newest CLI". GUI tags therefore come from the release list, never from /latest.
+# GUI releases are tagged gui-vX.Y.Z (the CLI's are cli-vX.Y.Z). Both streams are read
+# from the release list by prefix, never from /releases/latest, so which release GitHub
+# marks "latest" doesn't matter.
 # Prints the full tag (e.g. gui-v0.4.1) for an empty/"latest" spec (newest GUI release),
 # a bare major.minor (that family's newest patch), or an exact tag.
 resolve_gui_tag() {
